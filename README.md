@@ -107,6 +107,32 @@ export default {
 
 `ctx` holds `root`, `config`, `say`, `fail`, `sh`, `run`, `install(dirs)`, `packages()` and `pnpmRoots()`. The config can also live under a `"monoheal"` key in the root `package.json`.
 
+## CI workflows
+
+Keep workflow files thin: install monoheal, then run one job. The same job runs on a laptop.
+
+```yaml
+steps:
+  - uses: actions/checkout@v5
+  - uses: actions/setup-node@v5
+    with: { node-version: 24 }
+  - run: npm i -g monoheal
+  - run: monoheal workflow type-check
+```
+
+Built-in jobs: `install`, `clean-update`, `doctor`, `build` (the test app), `type-check` (`tsc --noEmit` in every package
+with a tsconfig.json) and `fresh-clone` (clones the current commit into a temp folder and builds it there, so nothing left
+on the machine can hide a failure). `monoheal workflow --list` prints every job.
+
+Add your own in the config, as one command or a list (a `monoheal ...` line runs the same monoheal):
+
+```json
+{ "workflows": { "lint": ["monoheal install", "pnpm -r lint"] } }
+```
+
+A plugin can add jobs too: `export default { name: "team", workflows: { "team-check": (ctx, args) => 0 } }`.
+In GitHub Actions each job prints in a log group and adds a PASS/FAIL row to the job summary.
+
 ## Test
 
 ```sh

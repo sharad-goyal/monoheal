@@ -38,4 +38,14 @@ writeFileSync(join(d, "monoheal.config.json"), JSON.stringify({ plugins: ["plug-
 rmSync(join(d, "node_modules"), { recursive: true, force: true });
 const hp = spawnSync(process.execPath, [bin, "hi"], { cwd: d, encoding: "utf8" }); console.log(hp.stdout.slice(-400), hp.stderr.slice(-400));
 ok(hp.status === 0 && /hi from package plugin/.test(hp.stdout), "plugin from a dependency loads on a fresh clone (installs first)");
+// workflow jobs: a plugin job, a config job (a "monoheal ..." line runs this monoheal), a built-in job, the job summary row, a failing job
+writeFileSync(join(d, "wf.mjs"), 'export default { name: "wf", workflows: { "team-check": (ctx, a) => { ctx.say("team check " + a.join(" ")); return 0; } } };');
+writeFileSync(join(d, "monoheal.config.json"), JSON.stringify({ plugins: ["./wf.mjs"], workflows: { greet: ["node -e \"console.log('greet ok')\"", "monoheal doctor"], bad: "node -e \"process.exit(3)\"" } }));
+const sum = join(d, "summary.md"), wf = (...a) => spawnSync(process.execPath, [bin, "workflow", ...a], { cwd: d, encoding: "utf8", env: { ...process.env, GITHUB_ACTIONS: "true", GITHUB_STEP_SUMMARY: sum } });
+const ls = wf("--list"); ok(ls.status === 0 && ["team-check", "greet", "install", "fresh-clone"].every((j) => ls.stdout.includes(j)), "workflow --list shows plugin, config and built-in jobs");
+const tc = wf("team-check", "x"); ok(tc.status === 0 && /team check x/.test(tc.stdout) && /::group::monoheal workflow team-check/.test(tc.stdout), "plugin workflow job runs in a log group");
+ok(wf("greet").status === 0 && /greet ok/.test(readFileSync(sum, "utf8") + wf("greet").stdout), "config workflow job runs its lines");
+ok(wf("install").status === 0, "built-in workflow job install");
+const bd = wf("bad"); ok(bd.status === 3 && /\| bad \| FAIL/.test(readFileSync(sum, "utf8")), "a failing job exits with its code and a FAIL summary row");
+ok(wf("nope").status === 1, "unknown job fails");
 rmSync(d, { recursive: true, force: true });

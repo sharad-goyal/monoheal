@@ -32,6 +32,7 @@ const USAGE = `monoheal ${VERSION}  (same in PowerShell, cmd and sh)
   monoheal deploy | release    run the "deploy" / "release" command from ${CONFIG_FILE}
   monoheal login               get a registry token ("registry" in ${CONFIG_FILE}) and/or run its "login" command
   monoheal doctor              check Node, pnpm, git, config, installs; prints PASS/FAIL per check
+  monoheal workflow <job>      run one CI job the same way on a laptop and in CI (monoheal workflow --list)
 
   [app] is a folder (default: the "app" in ${CONFIG_FILE}, else the current folder if it is a Next.js app).
   Extra arguments after the app go to next (e.g. monoheal dev web -p 3001).
@@ -193,6 +194,36 @@ for (const spec of noPlugins ? [] : config.plugins ?? []) { const url = resolveP
   const m = await import(url); plugins.push({ spec, ...(m.default ?? m) }); }
 const pluginCmd = (c) => plugins.find((p) => typeof p.commands?.[c] === "function");
 
+// ---- workflow (thin CI files: npm i -g monoheal, then monoheal workflow <job>) -----------------------------------------
+// A job comes from a plugin ("workflows": { <job>: (ctx, args) => exitCode }), else "workflows" in the config (a command
+// line or a list of them; "monoheal ..." lines run this same monoheal), else a built-in job. In GitHub Actions each job
+// gets a log group and one row in the job summary.
+const BUILTIN_JOBS = { install: "monoheal install", "clean-update": "monoheal update", doctor: "monoheal doctor",
+  build: "monoheal test-app", "type-check": "monoheal type-check", "fresh-clone": "monoheal fresh-clone" };
+const typeCheck = () => { installAll(); let bad = 0;
+  for (const d of packages()) if (existsSync(join(d, "tsconfig.json")) && readPkg(d)) { say(`tsc --noEmit in ${relative(root, d) || "."}`); if (pnpm(["exec", "tsc", "--noEmit", "-p", "."], { cwd: d }).status !== 0) bad++; }
+  process.exit(bad ? 1 : 0); };
+// a fresh clone of this commit in a temp folder: install and build there, so nothing left on the machine can hide a failure
+const freshClone = () => { if (!top) fail("not inside a git repository");
+  const d = join(process.env.RUNNER_TEMP || homedir(), `monoheal-fresh-${Date.now()}`), sha = git(top, "rev-parse", "HEAD").stdout.trim();
+  if (run("git", ["clone", "-q", "--no-checkout", top, d]).status !== 0 || run("git", ["checkout", "-q", sha], { cwd: d }).status !== 0) fail("could not clone this commit");
+  say(`fresh clone of ${sha.slice(0, 7)} in ${d}`); const r = spawnSync(process.execPath, [process.argv[1], "test-app"], { cwd: d, stdio: "inherit" });
+  rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); process.exit(r.status ?? 1); };
+const workflow = async (job, args) => {
+  const pj = plugins.find((p) => typeof p.workflows?.[job] === "function"), cj = config.workflows?.[job] ?? BUILTIN_JOBS[job];
+  const list = () => [...new Set([...plugins.flatMap((p) => Object.keys(p.workflows ?? {})), ...Object.keys(config.workflows ?? {}), ...Object.keys(BUILTIN_JOBS)])];
+  if (!job || job === "--list") { console.log(list().join("\n")); return 0; }
+  if (!pj && !cj) fail(`unknown workflow job "${job}"`, `one of: ${list().join(", ")}`);
+  const GH = !!process.env.GITHUB_ACTIONS, t0 = Date.now(); if (GH) console.log(`::group::monoheal workflow ${job}`);
+  let code = 0;
+  if (pj) code = (await pj.workflows[job](ctx, args)) ?? 0;
+  else for (const line of [].concat(cj)) { const self = line.match(/^monoheal\s+(.*)$/);
+    const r = self ? spawnSync(process.execPath, [process.argv[1], ...self[1].split(/\s+/), ...args], { cwd: root, stdio: "inherit" }) : sh(line, root);
+    code = r.status ?? 1; if (code) break; }
+  if (GH) { console.log("::endgroup::"); if (process.env.GITHUB_STEP_SUMMARY) writeFileSync(process.env.GITHUB_STEP_SUMMARY, `| ${job} | ${code ? "FAIL" : "PASS"} | ${Math.round((Date.now() - t0) / 1000)} s |\n`, { flag: "a" }); }
+  if (code) console.error(`monoheal: workflow job "${job}" failed (exit ${code}; the error is above)`);
+  return code; };
+
 // ---- main ------------------------------------------------------------------------------------------------------------
 const [cmd = "--help", ...rest] = process.argv.slice(2);
 if (!cmd.startsWith("-") && cmd !== "help") { hook("pre", cmd); process.on("exit", (code) => { if (code === 0) hook("post", cmd); }); }
@@ -206,6 +237,9 @@ switch (cmd) {
   case "git-clean": gitClean(rest[0]); break;
   case "update": case "clean": case "clean-update": update(); break;
   case "doctor": doctor(); break;
+  case "workflow": process.exit(await workflow(rest[0], rest.slice(1)));
+  case "type-check": typeCheck(); break;
+  case "fresh-clone": freshClone(); break;
   case "dev": { const [app, a] = appAndArgs(); ensure(app); buildLinkedLibs(app); process.exit(next(app, "dev", a)); }
   case "build": { const [app, a] = appAndArgs(); ensure(app); buildLinkedLibs(app); process.exit(next(app, "build", a)); }
   case "start": { const [app, a] = appAndArgs(); ensure(app); buildLinkedLibs(app);

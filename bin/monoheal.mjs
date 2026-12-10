@@ -40,6 +40,12 @@ const USAGE = `monoheal ${VERSION}  (same in PowerShell, cmd and sh)
 // ---- repo, config ---------------------------------------------------------------------------------------------
 const top = (() => { const r = git(process.cwd(), "rev-parse", "--show-toplevel"); return r.status === 0 ? resolve(r.stdout.trim()) : ""; })();
 const root = top || process.cwd();
+// the repo's own pnpm ("packageManager": "pnpm@X") when the global pnpm is another version: another major uses another
+// store, and node_modules installed by one breaks the other (ERR_PNPM_UNEXPECTED_STORE)
+const pmWant = (() => { try { return (JSON.parse(readFileSync(join(root, "package.json"), "utf8")).packageManager ?? "").match(/^pnpm@(\d[^+]*)/)?.[1] ?? ""; } catch { return ""; } })();
+const pmHave = pmWant ? (spawnSync("pnpm", ["-v"], { encoding: "utf8", shell: WIN }).stdout ?? "").trim() : "";
+const PN = pmWant && pmHave !== pmWant ? ["npx", ["-y", `pnpm@${pmWant}`]] : ["pnpm", []];
+const pnpm = (args, opts = {}) => spawnSync(PN[0], [...PN[1], ...args], { stdio: "inherit", shell: WIN, ...opts });
 // config: monoheal.config.json, or the "monoheal" key of the root package.json
 const config = (() => { const f = join(root, CONFIG_FILE); if (!existsSync(f)) { try { return JSON.parse(readFileSync(join(root, "package.json"), "utf8")).monoheal ?? {}; } catch { return {}; } }
   try { return JSON.parse(readFileSync(f, "utf8")); } catch (e) { fail(`${CONFIG_FILE} is not valid JSON: ${e.message}`, `fix the JSON in ${f}`); } })();
@@ -76,8 +82,9 @@ const install = (r) => {
   let extra = [];
   for (let i = 0; i < 3; i++) {
     say(`pnpm install in ${relative(root, r) || "."}`);
-    const p = spawnSync("pnpm", ["install", "--no-frozen-lockfile", "--config.confirm-modules-purge=false", ...extra], { cwd: r, encoding: "utf8", shell: WIN, stdio: ["inherit", "pipe", "pipe"] });
-    process.stdout.write(p.stdout ?? ""); process.stderr.write(p.stderr ?? "");
+    const p = pnpm(["install", "--no-frozen-lockfile", "--config.confirm-modules-purge=false", ...extra], { cwd: r, encoding: "utf8", shell: WIN, stdio: ["inherit", "pipe", "pipe"] });
+    const out0 = `${p.stdout ?? ""}${p.stderr ?? ""}`; // a failure monoheal fixes prints one line, not pnpm's error box
+    if (p.status === 0 || i === 2 || !FIXES.some((x) => x.re.test(out0))) { process.stdout.write(p.stdout ?? ""); process.stderr.write(p.stderr ?? ""); }
     if (y0 !== null && existsSync(yml) && readFileSync(yml, "utf8") !== y0) writeFileSync(yml, y0);
     if (p.error) fail(`could not run pnpm (${p.error.message})`, "npm i -g pnpm   (or: corepack enable)");
     if (p.status === 0) return true;
@@ -118,8 +125,8 @@ const buildLinkedLibs = (app) => { const seen = new Set(), order = [];
   visit(app);
   for (const d of order) { const p = readPkg(d) ?? {}, x = p.exports?.["."] ?? p.exports, entry = p.main ?? (typeof x === "string" ? x : x?.import ?? x?.default);
     if (!p.scripts?.build || !entry || existsSync(join(d, entry))) continue;
-    say(`building ${relative(root, d)} (the app imports it; ${entry} is missing)`); if (run("pnpm", ["run", "build"], { cwd: d }).status !== 0) fail(`build failed in ${relative(root, d)}`); } };
-const next = (app, cmd, rest) => { const r = run("pnpm", ["exec", "next", cmd, ...rest], { cwd: app }); return r.status ?? 1; };
+    say(`building ${relative(root, d)} (the app imports it; ${entry} is missing)`); if (pnpm(["run", "build"], { cwd: d }).status !== 0) fail(`build failed in ${relative(root, d)}`); } };
+const next = (app, cmd, rest) => { const r = pnpm(["exec", "next", cmd, ...rest], { cwd: app }); return r.status ?? 1; };
 const ensure = (app) => { if (process.env.MONOHEAL_INSTALLED || !needsInstall(app)) return; installAll([app]); };
 const newestSource = (app) => { const fs = top ? git(app, "ls-files", "--", ".").stdout.split("\n").filter(Boolean) : [];
   return Math.max(0, ...fs.map((f) => { try { return statSync(join(app, f)).mtimeMs; } catch { return 0; } })); };

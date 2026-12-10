@@ -1,6 +1,6 @@
 {
   "name": "monoheal",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "One global command for Next.js pnpm monorepos: git-clean, dev, build, start, update and doctor that install what is missing and fix common pnpm failures by themselves, on Windows, macOS and Linux.",
   "type": "module",
   "bin": {

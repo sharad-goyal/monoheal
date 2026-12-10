@@ -195,8 +195,8 @@ const packPlugin = (spec) => { const m = spec.replace(/\\/g, "/").match(/node_mo
   const ws = join(root, "pnpm-workspace.yaml"), esc = m[1].replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
   const ver = (existsSync(ws) ? readFileSync(ws, "utf8").match(new RegExp(`^\\s+['"]?${esc}['"]?:\\s*['"]?([^\\s'"#]+)`, "m"))?.[1] : "") || "latest";
   const dir = join(homedir(), ".monoheal", "plugins", `${m[1].replace("/", "+")}@${ver}`); rmSync(dir, { recursive: true, force: true }); mkdirSync(dir, { recursive: true }); login();
-  const p = spawnSync("npm", ["pack", `${m[1]}@${ver}`, "--silent"], { cwd: dir, encoding: "utf8", shell: WIN });
-  const tgz = (p.stdout ?? "").trim().split(/\r?\n/).pop(); if (p.status !== 0 || !tgz) return "";
+  const p = spawnSync("npm", ["pack", `${m[1]}@${ver}`, "--silent", "--pack-destination", dir], { cwd: root, encoding: "utf8", shell: WIN }); // the repo .npmrc picks the registry
+  const tgz = (p.stdout ?? "").trim().split(/\r?\n/).pop(); if (p.status !== 0 || !tgz) { say(`npm pack ${m[1]}@${ver} failed: ${(p.stderr ?? "").trim().split("\n").pop()}`); return ""; }
   if (spawnSync("tar", ["-xzf", tgz], { cwd: dir }).status !== 0) return "";
   const file = join(dir, "package", m[2]); if (!existsSync(file)) return ""; say(`plugin ${m[1]}@${ver} fetched alone (npm pack) for this workflow job`); return pathToFileURL(file).href; };
 const packed = {};

@@ -176,10 +176,12 @@ const hook = (when, c) => { for (const p of plugins) { const f = p.hooks?.[`${wh
 // deploy rules). A plugin command with the same name as a built-in one replaces it.
 const plugins = [];
 const ctx = { root, top, config, say, fail, install: (dirs) => installAll(dirs), packages, pnpmRoots, sh, run };
-const resolvePlugin = (spec) => { try { return spec.startsWith(".") || spec.startsWith("/") || /^[A-Z]:/i.test(spec) ? pathToFileURL(resolve(root, spec)).href : pathToFileURL(createRequire(join(root, "package.json")).resolve(spec)).href; } catch { return ""; } };
+const resolvePlugin = (spec) => { try { return spec.startsWith(".") || spec.startsWith("/") || /^[A-Z]:/i.test(spec) ? (existsSync(resolve(root, spec)) ? pathToFileURL(resolve(root, spec)).href : "") : pathToFileURL(createRequire(join(root, "package.json")).resolve(spec)).href; } catch { return ""; } };
 // a fresh clone has no node_modules yet: install once (login first), then load the plugins
-if ((config.plugins ?? []).some((spec) => !resolvePlugin(spec))) { say("a plugin from the config is not installed yet: installing first"); installAll(); }
-for (const spec of config.plugins ?? []) { const url = resolvePlugin(spec);
+// --version, help, login and install never need a plugin (a fresh clone has none installed yet)
+const noPlugins = ["-v", "--version", "-h", "--help", "help", "login", "install", "i"].includes(process.argv[2] ?? "--help");
+if (!noPlugins && (config.plugins ?? []).some((spec) => !resolvePlugin(spec))) { say("a plugin from the config is not installed yet: installing first"); installAll(); }
+for (const spec of noPlugins ? [] : config.plugins ?? []) { const url = resolvePlugin(spec);
   if (!url) fail(`plugin "${spec}" is not installed`, `add it to the root package.json dependencies, then monoheal install`);
   const m = await import(url); plugins.push({ spec, ...(m.default ?? m) }); }
 const pluginCmd = (c) => plugins.find((p) => typeof p.commands?.[c] === "function");

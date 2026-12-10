@@ -3,7 +3,7 @@
 // usual pnpm failures by itself, so it works the same on a fresh clone and on a machine that is half set up.
 // Zero dependencies. Works in PowerShell, cmd and sh.
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync, rmSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, rmSync, readdirSync, statSync, mkdirSync } from "node:fs";
 import { join, dirname, resolve, relative, sep } from "node:path";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -188,8 +188,21 @@ const resolvePlugin = (spec) => { try { return spec.startsWith(".") || spec.star
 // a fresh clone has no node_modules yet: install once (login first), then load the plugins
 // --version, help, login and install never need a plugin (a fresh clone has none installed yet)
 const noPlugins = ["-v", "--version", "-h", "--help", "help", "login", "install", "i"].includes(process.argv[2] ?? "--help");
-if (!noPlugins && (config.plugins ?? []).some((spec) => !resolvePlugin(spec))) { say("a plugin from the config is not installed yet: installing first"); installAll(); }
-for (const spec of noPlugins ? [] : config.plugins ?? []) { const url = resolvePlugin(spec);
+// `workflow` jobs on a fresh CI box: a plugin given as a path inside node_modules ("./app/node_modules/<pkg>/plugin.mjs") is
+// fetched alone with npm pack (version from the pnpm catalog, else latest), so a job does not pay for a full install.
+// Only for plugins that need nothing but Node itself; other commands still install first.
+const packPlugin = (spec) => { const m = spec.replace(/\\/g, "/").match(/node_modules\/((?:@[^/]+\/)?[^/]+)\/(.+)$/); if (!m) return "";
+  const ws = join(root, "pnpm-workspace.yaml"), esc = m[1].replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+  const ver = (existsSync(ws) ? readFileSync(ws, "utf8").match(new RegExp(`^\\s+['"]?${esc}['"]?:\\s*['"]?([^\\s'"#]+)`, "m"))?.[1] : "") || "latest";
+  const dir = join(homedir(), ".monoheal", "plugins", `${m[1].replace("/", "+")}@${ver}`); rmSync(dir, { recursive: true, force: true }); mkdirSync(dir, { recursive: true }); login();
+  const p = spawnSync("npm", ["pack", `${m[1]}@${ver}`, "--silent"], { cwd: dir, encoding: "utf8", shell: WIN });
+  const tgz = (p.stdout ?? "").trim().split(/\r?\n/).pop(); if (p.status !== 0 || !tgz) return "";
+  if (spawnSync("tar", ["-xzf", tgz], { cwd: dir }).status !== 0) return "";
+  const file = join(dir, "package", m[2]); if (!existsSync(file)) return ""; say(`plugin ${m[1]}@${ver} fetched alone (npm pack) for this workflow job`); return pathToFileURL(file).href; };
+const packed = {};
+if (!noPlugins && process.argv[2] === "workflow") for (const spec of config.plugins ?? []) if (!resolvePlugin(spec)) packed[spec] = packPlugin(spec);
+if (!noPlugins && (config.plugins ?? []).some((spec) => !resolvePlugin(spec) && !packed[spec])) { say("a plugin from the config is not installed yet: installing first"); installAll(); }
+for (const spec of noPlugins ? [] : config.plugins ?? []) { const url = resolvePlugin(spec) || packed[spec];
   if (!url) fail(`plugin "${spec}" is not installed`, `add it to the root package.json dependencies, then monoheal install`);
   const m = await import(url); plugins.push({ spec, ...(m.default ?? m) }); }
 const pluginCmd = (c) => plugins.find((p) => typeof p.commands?.[c] === "function");

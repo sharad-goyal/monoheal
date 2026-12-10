@@ -133,6 +133,10 @@ Add your own in the config, as one command or a list (a `monoheal ...` line runs
 A plugin can add jobs too: `export default { name: "team", workflows: { "team-check": (ctx, args) => 0 } }`.
 In GitHub Actions each job prints in a log group and adds a PASS/FAIL row to the job summary.
 
+On a fresh CI box a `workflow` job does not install the whole repo just to load a plugin: a plugin given as a path inside
+`node_modules` (`"./app/node_modules/<package>/plugin.mjs"`) is fetched alone with `npm pack` (version from the pnpm catalog,
+else latest). This is for plugins that need only Node itself.
+
 ## Test
 
 ```sh

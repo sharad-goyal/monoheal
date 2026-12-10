@@ -48,4 +48,9 @@ ok(wf("greet").status === 0 && /greet ok/.test(readFileSync(sum, "utf8") + wf("g
 ok(wf("install").status === 0, "built-in workflow job install");
 const bd = wf("bad"); ok(bd.status === 3 && /\| bad \| FAIL/.test(readFileSync(sum, "utf8")), "a failing job exits with its code and a FAIL summary row");
 ok(wf("nope").status === 1, "unknown job fails");
+// a workflow job on a fresh box: a plugin path inside node_modules is fetched alone with npm pack, no full install
+rmSync(join(d, "node_modules"), { recursive: true, force: true });
+writeFileSync(join(d, "monoheal.config.json"), JSON.stringify({ plugins: ["./sub/node_modules/is-number/index.js"], workflows: { hi: "node -e \"console.log('hi')\"" } }));
+const pp = wf("hi"); console.log(pp.stdout.slice(-300), pp.stderr.slice(-300));
+ok(pp.status === 0 && /fetched alone/.test(pp.stdout) && !existsSync(join(d, "node_modules")), "workflow job fetches a missing plugin with npm pack, no install");
 rmSync(d, { recursive: true, force: true });

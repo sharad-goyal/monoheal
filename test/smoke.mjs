@@ -1,7 +1,7 @@
 // Smoke test: a pnpm workspace whose lockfile holds a version newer than minimumReleaseAge (the ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION
 // case) and a project whose node_modules is gone. monoheal install must fix both with no manual step and leave the yaml unchanged.
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 const WIN = process.platform === "win32", bin = new URL("../bin/monoheal.mjs", import.meta.url).pathname.replace(/^\/([A-Z]:)/, "$1");
@@ -29,4 +29,13 @@ writeFileSync(join(d, "plug.mjs"), 'export default { name: "plug", commands: { h
 writeFileSync(join(d, "monoheal.config.json"), JSON.stringify({ plugins: ["./plug.mjs"] }));
 const h = spawnSync(process.execPath, [bin, "hello"], { cwd: d, encoding: "utf8" });
 ok(h.status === 0 && /hello from plugin/.test(h.stdout), "plugin command runs");
+// a plugin shipped in a dependency, on a fresh clone (no node_modules): monoheal installs first, then loads it
+mkdirSync(join(d, "plug-pkg"));
+writeFileSync(join(d, "plug-pkg", "package.json"), JSON.stringify({ name: "plug-pkg", version: "1.0.0", type: "module", exports: { "./plugin": "./plugin.mjs" } }));
+writeFileSync(join(d, "plug-pkg", "plugin.mjs"), 'export default { name: "pkg", commands: { hi: (ctx) => { ctx.say("hi from package plugin"); return 0; } } };');
+const pk = JSON.parse(readFileSync(join(d, "package.json"), "utf8")); pk.dependencies["plug-pkg"] = "file:./plug-pkg"; writeFileSync(join(d, "package.json"), JSON.stringify(pk));
+writeFileSync(join(d, "monoheal.config.json"), JSON.stringify({ plugins: ["plug-pkg/plugin"] }));
+rmSync(join(d, "node_modules"), { recursive: true, force: true });
+const hp = spawnSync(process.execPath, [bin, "hi"], { cwd: d, encoding: "utf8" }); console.log(hp.stdout.slice(-400), hp.stderr.slice(-400));
+ok(hp.status === 0 && /hi from package plugin/.test(hp.stdout), "plugin from a dependency loads on a fresh clone (installs first)");
 rmSync(d, { recursive: true, force: true });

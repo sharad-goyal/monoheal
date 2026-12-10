@@ -1,0 +1,13 @@
+{
+  "name": "monoheal",
+  "version": "0.1.0",
+  "description": "One global command for Next.js pnpm monorepos: git-clean, dev, build, start, update and doctor that install what is missing and fix common pnpm failures by themselves, on Windows, macOS and Linux.",
+  "type": "module",
+  "bin": { "monoheal": "bin/monoheal.mjs" },
+  "files": ["bin", "README.md", "LICENSE"],
+  "engines": { "node": ">=20" },
+  "keywords": ["nextjs", "next.js", "pnpm", "monorepo", "cli", "self-healing", "workspace", "developer-experience", "fresh-clone", "windows"],
+  "author": "Sharad Goyal",
+  "license": "MIT",
+  "scripts": { "test": "node test/smoke.mjs" }
+}

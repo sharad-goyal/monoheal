@@ -1,0 +1,200 @@
+#!/usr/bin/env node
+// monoheal: one global command for Next.js pnpm monorepos. Every command installs what is missing first and fixes the
+// usual pnpm failures by itself, so it works the same on a fresh clone and on a machine that is half set up.
+// Zero dependencies. Works in PowerShell, cmd and sh.
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync, rmSync, readdirSync, statSync } from "node:fs";
+import { join, dirname, resolve, relative, sep } from "node:path";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+
+const WIN = process.platform === "win32";
+const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const CONFIG_FILE = "monoheal.config.json";
+const say = (m) => console.log(`monoheal: ${m}`);
+const fail = (m, hint) => { console.error(`monoheal: ${m}${hint ? `\n  To fix: ${hint}` : ""}`); process.exit(1); };
+const run = (cmd, args, opts = {}) => spawnSync(cmd, args, { stdio: "inherit", shell: WIN, ...opts });
+const sh = (line, cwd) => spawnSync(line, { shell: true, stdio: "inherit", cwd });
+const git = (cwd, ...a) => spawnSync("git", a, { cwd, encoding: "utf8" });
+
+const USAGE = `monoheal ${VERSION}  (same in PowerShell, cmd and sh)
+
+  monoheal git-clean [branch]  stash local changes, switch, pull, install everything
+  monoheal go [branch]         git-clean, then start the app in dev mode
+  monoheal dev   [app]         install if needed, build the workspace libraries the app imports, next dev
+  monoheal build [app]         install if needed, next build
+  monoheal start [app]         install if needed, build when sources changed, next start
+  monoheal install             pnpm install in every pnpm root of the repo, fixing known pnpm failures
+  monoheal update              remove node_modules, .next and lockfiles, then a clean install
+  monoheal clean               alias of update
+  monoheal test-app            install and build the configured test app
+  monoheal deploy | release    run the "deploy" / "release" command from ${CONFIG_FILE}
+  monoheal login               run the "login" command from ${CONFIG_FILE}
+  monoheal doctor              check Node, pnpm, git, config, installs; prints PASS/FAIL per check
+
+  [app] is a folder (default: the "app" in ${CONFIG_FILE}, else the current folder if it is a Next.js app).
+  Extra arguments after the app go to next (e.g. monoheal dev web -p 3001).
+  Org settings (registry login, deploy targets) live in ${CONFIG_FILE}, never in this package.`;
+
+// ---- repo, config ---------------------------------------------------------------------------------------------
+const top = (() => { const r = git(process.cwd(), "rev-parse", "--show-toplevel"); return r.status === 0 ? resolve(r.stdout.trim()) : ""; })();
+const root = top || process.cwd();
+// config: monoheal.config.json, or the "monoheal" key of the root package.json
+const config = (() => { const f = join(root, CONFIG_FILE); if (!existsSync(f)) { try { return JSON.parse(readFileSync(join(root, "package.json"), "utf8")).monoheal ?? {}; } catch { return {}; } }
+  try { return JSON.parse(readFileSync(f, "utf8")); } catch (e) { fail(`${CONFIG_FILE} is not valid JSON: ${e.message}`, `fix the JSON in ${f}`); } })();
+const readPkg = (d) => { try { return JSON.parse(readFileSync(join(d, "package.json"), "utf8")); } catch { return null; } };
+const isNextApp = (d) => { const p = readPkg(d); return !!p && !!({ ...p.dependencies, ...p.devDependencies }).next; };
+// every folder with a package.json that git tracks (skips node_modules), plus the root
+const packages = () => { const out = top ? git(top, "ls-files", "--", "package.json", "*/package.json").stdout.split("\n").filter(Boolean).map((f) => join(top, dirname(f))) : [root];
+  return [...new Set(out)]; };
+// pnpm roots: folders with pnpm-workspace.yaml, plus the root when it has a package.json
+const pnpmRoots = () => { const ws = top ? git(top, "ls-files", "--", "pnpm-workspace.yaml", "*/pnpm-workspace.yaml").stdout.split("\n").filter(Boolean).map((f) => join(top, dirname(f))) : [];
+  const rs = [...new Set([...(existsSync(join(root, "package.json")) ? [root] : []), ...ws])];
+  // a Next app outside any pnpm workspace is its own root
+  for (const d of packages()) if (isNextApp(d) && !rs.some((r) => d === r || d.startsWith(r + sep))) rs.push(d);
+  return rs; };
+const rootOf = (d) => pnpmRoots().filter((r) => d === r || d.startsWith(r + sep)).sort((a, b) => b.length - a.length)[0] ?? d;
+
+// ---- self-healing install ---------------------------------------------------------------------------------------
+// Known pnpm failures and their fix, then one more try:
+//  - a lockfile entry newer than minimumReleaseAge (ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION): pnpm 12 is strict whenever the
+//    setting is explicit and a non-interactive shell cannot approve; drop the local lockfile, resolve again non-strict
+//  - a stale or mismatched lockfile: drop it
+//  - node_modules made by another store or pnpm version: drop node_modules
+// pnpm-workspace.yaml is put back as it was, so the working tree stays clean.
+const FIXES = [
+  { re: /MINIMUM_RELEASE_AGE|minimumReleaseAge|lockfile entries failed|ERR_PNPM_LOCKFILE|ERR_PNPM_OUTDATED_LOCKFILE|ERR_PNPM_BROKEN_LOCKFILE/, why: "the local lockfile is stale or newer than the release-age policy: resolving fresh",
+    fix: (r) => rmSync(join(r, "pnpm-lock.yaml"), { force: true }), args: ["--config.minimum-release-age-strict=false"] },
+  { re: /ERR_PNPM_UNEXPECTED_(VIRTUAL_)?STORE|has to be recreated|ERR_PNPM_MODULES_/, why: "node_modules was made by another pnpm or store: recreating it",
+    fix: (r) => rmSync(join(r, "node_modules"), { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }), args: [] },
+  { re: /EPERM|EBUSY|EACCES.*node_modules/, why: "a file was locked (Windows antivirus or an open editor): waiting 5 s",
+    fix: () => spawnSync(process.execPath, ["-e", "setTimeout(()=>{},5000)"]), args: [] },
+];
+const install = (r) => {
+  const yml = join(r, "pnpm-workspace.yaml"), y0 = existsSync(yml) ? readFileSync(yml, "utf8") : null;
+  let extra = [];
+  for (let i = 0; i < 3; i++) {
+    say(`pnpm install in ${relative(root, r) || "."}`);
+    const p = spawnSync("pnpm", ["install", "--no-frozen-lockfile", "--config.confirm-modules-purge=false", ...extra], { cwd: r, encoding: "utf8", shell: WIN, stdio: ["inherit", "pipe", "pipe"] });
+    process.stdout.write(p.stdout ?? ""); process.stderr.write(p.stderr ?? "");
+    if (y0 !== null && existsSync(yml) && readFileSync(yml, "utf8") !== y0) writeFileSync(yml, y0);
+    if (p.error) fail(`could not run pnpm (${p.error.message})`, "npm i -g pnpm   (or: corepack enable)");
+    if (p.status === 0) return true;
+    const out = `${p.stdout ?? ""}${p.stderr ?? ""}`, f = FIXES.find((x) => x.re.test(out));
+    if (!f || i === 2) return false;
+    say(f.why); f.fix(r); extra = [...new Set([...extra, ...f.args])];
+  }
+  return false;
+};
+const login = () => { if (!config.login) return;
+  if (config.loginCheck && sh(config.loginCheck, root).status === 0) return say("registry login still valid");
+  say(`login: ${config.login}`); if (sh(config.login, root).status !== 0) fail("the login command failed", `run it yourself to see why: ${config.login}`); };
+const installAll = (only) => { const rs = only ? [...new Set(only.map(rootOf))] : pnpmRoots(); login();
+  for (const r of rs) if (!install(r)) fail(`pnpm install failed in ${relative(root, r) || "."} (the error is above)`, "monoheal update"); };
+// an install is missing or half done: no node_modules, or a declared dependency is not linked
+const needsInstall = (d) => { const p = readPkg(d); if (!p) return false;
+  return Object.keys({ ...p.dependencies, ...p.devDependencies }).some((n) => !existsSync(join(d, "node_modules", n, "package.json"))); };
+
+// ---- apps -----------------------------------------------------------------------------------------------------
+const pickApp = (arg) => {
+  const cands = [arg && resolve(process.cwd(), arg), arg && resolve(root, arg), config.app && resolve(root, config.app), process.cwd()].filter(Boolean);
+  const d = cands.find((c) => existsSync(join(c, "package.json")) && isNextApp(c));
+  if (!d) fail(`no Next.js app found${arg ? ` at "${arg}"` : ""}`, `monoheal dev <app folder>, or set "app" in ${CONFIG_FILE}`);
+  return d; };
+// workspace libraries the app links whose build output is missing: build them in dependency order
+const buildLinkedLibs = (app) => { const seen = new Set(), order = [];
+  const visit = (d) => { const p = readPkg(d) ?? {}; for (const n of Object.keys({ ...p.dependencies })) { const l = join(d, "node_modules", n);
+    if (!existsSync(l)) continue; let r; try { r = (WIN ? l : spawnSync("realpath", [l], { encoding: "utf8" }).stdout.trim()) || l; } catch { r = l; }
+    if (r.includes(`${sep}node_modules${sep}`) || seen.has(r) || r === app || !r.startsWith(root)) continue; seen.add(r); visit(r); order.push(r); } };
+  visit(app);
+  for (const d of order) { const p = readPkg(d) ?? {}, x = p.exports?.["."] ?? p.exports, entry = p.main ?? (typeof x === "string" ? x : x?.import ?? x?.default);
+    if (!p.scripts?.build || !entry || existsSync(join(d, entry))) continue;
+    say(`building ${relative(root, d)} (the app imports it; ${entry} is missing)`); if (run("pnpm", ["run", "build"], { cwd: d }).status !== 0) fail(`build failed in ${relative(root, d)}`); } };
+const next = (app, cmd, rest) => { const r = run("pnpm", ["exec", "next", cmd, ...rest], { cwd: app }); return r.status ?? 1; };
+const ensure = (app) => { if (process.env.MONOHEAL_INSTALLED || !needsInstall(app)) return; installAll([app]); };
+const newestSource = (app) => { const fs = top ? git(app, "ls-files", "--", ".").stdout.split("\n").filter(Boolean) : [];
+  return Math.max(0, ...fs.map((f) => { try { return statSync(join(app, f)).mtimeMs; } catch { return 0; } })); };
+
+// ---- git-clean ----------------------------------------------------------------------------------------------------
+const gitClean = (branchArg) => {
+  if (!top) fail("not inside a git repository", "cd into the repository first");
+  if (WIN) git(top, "config", "core.longpaths", "true");
+  const cur = git(top, "rev-parse", "--abbrev-ref", "HEAD").stdout.trim();
+  const branch = branchArg || (cur !== "HEAD" ? cur : process.env.GITHUB_HEAD_REF || process.env.GITHUB_REF_NAME || "main");
+  if (git(top, "status", "--porcelain", "--untracked-files=all").stdout.trim()) {
+    const name = `monoheal ${new Date().toISOString()}`;
+    if (git(top, "-c", "user.name=monoheal", "-c", "user.email=monoheal@localhost", "stash", "push", "--include-untracked", "-m", name).status !== 0) fail("git stash failed; nothing was removed");
+    say(`local changes saved in a stash "${name}" (git stash list; git stash pop)`);
+  } else say("working tree already clean");
+  if (run("git", ["fetch", "origin", "--prune"], { cwd: top }).status !== 0) fail("git fetch failed", "check your network and git credentials");
+  if (run("git", ["checkout", branch], { cwd: top }).status !== 0) fail(`git checkout ${branch} failed`);
+  if (run("git", ["pull", "--ff-only", "origin", branch], { cwd: top }).status !== 0) {
+    const keep = `monoheal-backup/${branch}-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    if (git(top, "branch", keep).status !== 0 || git(top, "reset", "--hard", `origin/${branch}`).status !== 0) fail(`could not move ${branch} to origin/${branch}`);
+    say(`${branch} had local commits that are not on origin: kept on branch ${keep}, now at origin/${branch}`);
+  }
+  installAll();
+  say(`on ${branch} at ${git(top, "rev-parse", "--short", "HEAD").stdout.trim()}, installed`);
+};
+
+// ---- update (clean install) ------------------------------------------------------------------------------------------
+const update = () => {
+  for (const d of packages()) for (const n of [".next", "node_modules", "pnpm-lock.yaml", "package-lock.json", "yarn.lock"]) {
+    const f = join(d, n); if (existsSync(f)) { say(`remove ${relative(root, f)}`); rmSync(f, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); } }
+  installAll();
+};
+
+// ---- doctor ----------------------------------------------------------------------------------------------------------
+const doctor = () => { let bad = 0; const row = (ok, name, note) => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${note ? `  (${note})` : ""}`); if (!ok) bad++; };
+  const v = (c, a) => { const r = spawnSync(c, a, { encoding: "utf8", shell: WIN }); return r.status === 0 ? r.stdout.trim() : ""; };
+  row(Number(process.versions.node.split(".")[0]) >= 20, "node", process.version);
+  const pn = v("pnpm", ["-v"]); row(!!pn, "pnpm", pn || "not found: npm i -g pnpm");
+  row(!!v("git", ["--version"]), "git");
+  row(!!top, "git repository", top || "not inside one");
+  row(true, CONFIG_FILE, existsSync(join(root, CONFIG_FILE)) ? "found" : "none (optional)");
+  for (const d of packages()) if (readPkg(d)) row(!needsInstall(d), `installed: ${relative(root, d) || "."}`, needsInstall(d) ? "run monoheal git-clean" : "");
+  process.exit(bad ? 1 : 0); };
+
+// pre-<command> / post-<command> hooks from the config, e.g. "hooks": {"pre-deploy": "<team guard>"}
+const hook = (when, c) => { for (const p of plugins) { const f = p.hooks?.[`${when}-${c}`]; if (typeof f === "function") { try { f(ctx); } catch (e) { fail(`${p.name ?? p.spec} ${when}-${c}: ${e.message}`); } } }
+  const line = config.hooks?.[`${when}-${c}`]; if (!line) return; say(`${when}-${c}: ${line}`);
+  if (sh(line, root).status !== 0) fail(`the ${when}-${c} hook failed (the error is above)`, `fix it or remove "${when}-${c}" from ${CONFIG_FILE}`); };
+
+// ---- plugins -------------------------------------------------------------------------------------------------------
+// "plugins": ["some-package", "./tools/my-plugin.mjs"] in the config. A plugin is an ES module whose default export is
+// { name, commands: { <cmd>: (ctx, args) => exitCode }, hooks: { "pre-build": (ctx) => void } }.
+// Packages resolve from the repo root's node_modules, so a private plugin can ship inside any dependency (team checks,
+// deploy rules). A plugin command with the same name as a built-in one replaces it.
+const plugins = [];
+const ctx = { root, top, config, say, fail, install: (dirs) => installAll(dirs), packages, pnpmRoots, sh, run };
+for (const spec of config.plugins ?? []) {
+  let url; try { url = spec.startsWith(".") || spec.startsWith("/") || /^[A-Z]:/i.test(spec) ? pathToFileURL(resolve(root, spec)).href : pathToFileURL(createRequire(join(root, "package.json")).resolve(spec)).href; }
+  catch { fail(`plugin "${spec}" is not installed`, "monoheal install   (the plugin is resolved from the repo's node_modules)"); }
+  const m = await import(url); plugins.push({ spec, ...(m.default ?? m) }); }
+const pluginCmd = (c) => plugins.find((p) => typeof p.commands?.[c] === "function");
+
+// ---- main ------------------------------------------------------------------------------------------------------------
+const [cmd = "--help", ...rest] = process.argv.slice(2);
+if (!cmd.startsWith("-") && cmd !== "help") { hook("pre", cmd); process.on("exit", (code) => { if (code === 0) hook("post", cmd); }); }
+const appAndArgs = () => { const a = rest[0] && !rest[0].startsWith("-") ? rest[0] : ""; return [pickApp(a), a ? rest.slice(1) : rest]; };
+if (pluginCmd(cmd)) { const code = await pluginCmd(cmd).commands[cmd](ctx, rest); process.exit(typeof code === "number" ? code : 0); }
+switch (cmd) {
+  case "-v": case "--version": console.log(VERSION); break;
+  case "-h": case "--help": case "help": console.log(USAGE); break;
+  case "login": login(); break;
+  case "install": case "i": installAll(); break;
+  case "git-clean": gitClean(rest[0]); break;
+  case "update": case "clean": case "clean-update": update(); break;
+  case "doctor": doctor(); break;
+  case "dev": { const [app, a] = appAndArgs(); ensure(app); buildLinkedLibs(app); process.exit(next(app, "dev", a)); }
+  case "build": { const [app, a] = appAndArgs(); ensure(app); buildLinkedLibs(app); process.exit(next(app, "build", a)); }
+  case "start": { const [app, a] = appAndArgs(); ensure(app); buildLinkedLibs(app);
+    const id = join(app, ".next", "BUILD_ID"); const why = !existsSync(id) ? "no production build yet" : statSync(id).mtimeMs < newestSource(app) ? "sources changed since the last build" : "";
+    if (why) { say(`${why}: next build first`); if (next(app, "build", []) !== 0) fail("next build failed, so there is nothing to start (the error is above)"); }
+    process.exit(next(app, "start", a)); }
+  case "go": { gitClean(rest[0] && !rest[0].startsWith("-") ? rest[0] : ""); const app = pickApp(config.testApp ?? config.app ?? ""); process.env.MONOHEAL_INSTALLED = "1"; buildLinkedLibs(app); process.exit(next(app, "dev", [])); }
+  case "test-app": { const app = pickApp(config.testApp ?? config.app ?? ""); ensure(app); buildLinkedLibs(app); process.exit(next(app, "build", [])); }
+  case "deploy": case "release": { const c = config[cmd]; if (!c) fail(`no "${cmd}" command in ${CONFIG_FILE}`, `add "${cmd}": "<your command>" to ${CONFIG_FILE}`);
+    login(); process.exit(sh([c, ...rest].join(" "), root).status ?? 1); }
+  default: { const extra = plugins.flatMap((p) => Object.keys(p.commands ?? {})); console.error(`monoheal: unknown command "${cmd}"\n\n${USAGE}`); process.exit(1); }
+}

@@ -26,7 +26,7 @@ Run them from anywhere inside the repo. They work the same in PowerShell, cmd an
 | `monoheal doctor` | Checks Node, pnpm, git, the config and each package's install. Prints PASS or FAIL per line |
 | `monoheal test-app` | Installs and builds the configured test app |
 | `monoheal deploy` / `monoheal release` | Runs your own `deploy` / `release` command from the config |
-| `monoheal login` | Runs your own registry login command from the config |
+| `monoheal login` | Gets a private registry token from your own command and saves it to `~/.npmrc`, or runs your own login command |
 
 `[app]` is a folder. When you leave it out, monoheal uses `app` from the config, or the current folder if it is a Next.js app.
 
@@ -67,6 +67,7 @@ Settings that belong to your team, not to this package, go in `monoheal.config.j
 {
   "app": "apps/web",
   "testApp": "apps/web",
+  "registry": { "url": "https://npm.example.com/repo/", "tokenCommand": "a command that prints a token", "sessionCommand": "a command that signs you in" },
   "login": "your-registry-login-command",
   "loginCheck": "a command that exits 0 while the login is still valid",
   "deploy": "your-deploy-command",

@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync, rmSync, readdirSync, statSync } from "node:fs";
 import { join, dirname, resolve, relative, sep } from "node:path";
 import { createRequire } from "node:module";
+import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
 
 const WIN = process.platform === "win32";
@@ -29,7 +30,7 @@ const USAGE = `monoheal ${VERSION}  (same in PowerShell, cmd and sh)
   monoheal clean               alias of update
   monoheal test-app            install and build the configured test app
   monoheal deploy | release    run the "deploy" / "release" command from ${CONFIG_FILE}
-  monoheal login               run the "login" command from ${CONFIG_FILE}
+  monoheal login               get a registry token ("registry" in ${CONFIG_FILE}) and/or run its "login" command
   monoheal doctor              check Node, pnpm, git, config, installs; prints PASS/FAIL per check
 
   [app] is a folder (default: the "app" in ${CONFIG_FILE}, else the current folder if it is a Next.js app).
@@ -86,9 +87,17 @@ const install = (r) => {
   }
   return false;
 };
-const login = () => { if (!config.login) return;
+// "registry": { "url", "tokenCommand" (prints a token), "sessionCommand" (signs in when tokenCommand fails) }: the token goes
+// to ~/.npmrc for that registry only. "login": any other command. Both run before every install.
+const login = () => { const g = config.registry; if (!config.login && !g?.tokenCommand) return;
   if (config.loginCheck && sh(config.loginCheck, root).status === 0) return say("registry login still valid");
-  say(`login: ${config.login}`); if (sh(config.login, root).status !== 0) fail("the login command failed", `run it yourself to see why: ${config.login}`); };
+  if (config.login) { say(`login: ${config.login}`); if (sh(config.login, root).status !== 0) fail("the login command failed", `run it yourself to see why: ${config.login}`); }
+  if (!g?.tokenCommand || !g.url) return; const get = () => spawnSync(g.tokenCommand, { shell: true, cwd: root, encoding: "utf8" });
+  let r = get(); if (r.status !== 0 && g.sessionCommand && !process.env.CI) { say(`no session: ${g.sessionCommand}`); sh(g.sessionCommand, root); r = get(); }
+  const tok = (r.stdout || "").trim(); if (r.status !== 0 || !tok) fail("could not get a registry token", `run it yourself to see why: ${g.tokenCommand}`);
+  const rc = join(homedir(), ".npmrc"), key = `${g.url.replace(/^https?:/, "").replace(/\/?$/, "/")}:_authToken=`;
+  const ls = (existsSync(rc) ? readFileSync(rc, "utf8").split(/\r?\n/) : []).filter((l) => l.trim() && !l.startsWith(key));
+  writeFileSync(rc, [...ls, key + tok].join("\n") + "\n"); say(`registry token saved for ${g.url}`); };
 const installAll = (only) => { const rs = only ? [...new Set(only.map(rootOf))] : pnpmRoots(); login();
   for (const r of rs) if (!install(r)) fail(`pnpm install failed in ${relative(root, r) || "."} (the error is above)`, "monoheal update"); };
 // an install is missing or half done: no node_modules, or a declared dependency is not linked

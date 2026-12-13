@@ -10,6 +10,21 @@ npm i -g monoheal
 
 Requires Node 20 or newer, pnpm and git. It has no dependencies.
 
+
+## A broken pnpm is fixed, not reported (0.3.0)
+
+`monoheal` needs only Node and npm. When the `pnpm` on PATH does not run (a half-installed self-update, npm's allow-scripts
+skipping pnpm's install script, a stale shim), or is not the repo's `packageManager` version, monoheal removes the broken copy
+(`%LOCALAPPDATA%\pnpm\.tools` on Windows, `$PNPM_HOME/.tools` on Linux and macOS) and runs the right pnpm from
+`~/.monoheal/pnpm/<version>`. Repos can expose it as two npm scripts:
+
+```json
+"scripts": { "setup": "npx -y monoheal@latest setup", "start": "npx -y monoheal@latest start" }
+```
+
+`npm run setup` repairs pnpm, logs in to the registry from monoheal.config.json, installs everything and builds the app.
+`npm start` runs it. Registry, account and login commands live only in the repo's config, never in this package.
+
 ## Commands
 
 Run them from anywhere inside the repo. They work the same in PowerShell, cmd and sh.

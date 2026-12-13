@@ -25,6 +25,7 @@ const USAGE = `monoheal ${VERSION}  (same in PowerShell, cmd and sh)
   monoheal dev   [app]         install if needed, build the workspace libraries the app imports, next dev
   monoheal build [app]         install if needed, next build
   monoheal start [app]         install if needed, build when sources changed, next start
+  monoheal setup               repair pnpm, registry login, install everything, build the app (npm run setup)
   monoheal install             pnpm install in every pnpm root of the repo, fixing known pnpm failures
   monoheal update              remove node_modules, .next and lockfiles, then a clean install
   monoheal clean               alias of update
@@ -44,9 +45,38 @@ const root = top || process.cwd();
 // the repo's own pnpm ("packageManager": "pnpm@X") when the global pnpm is another version: another major uses another
 // store, and node_modules installed by one breaks the other (ERR_PNPM_UNEXPECTED_STORE)
 const pmWant = (() => { try { return (JSON.parse(readFileSync(join(root, "package.json"), "utf8")).packageManager ?? "").match(/^pnpm@(\d[^+]*)/)?.[1] ?? ""; } catch { return ""; } })();
-const pmHave = pmWant ? (spawnSync("pnpm", ["-v"], { encoding: "utf8", shell: WIN }).stdout ?? "").trim() : "";
-const PN = pmWant && pmHave !== pmWant ? ["npx", ["-y", `pnpm@${pmWant}`]] : ["pnpm", []];
-const pnpm = (args, opts = {}) => spawnSync(PN[0], [...PN[1], ...args], { stdio: "inherit", shell: WIN, ...opts });
+// pnpm repair, OS-aware (0.3.0): a global pnpm that is broken never blocks a command.
+//  - Windows: pnpm's self-switch copies in %LOCALAPPDATA%\pnpm\.tools whose "pnpm" is a bare placeholder (no .exe, because npm 11
+//    skipped pnpm's install script) are removed ("...\.tools\pnpm\<v>\node_modules\pnpm\pnpm is not recognized")
+//  - Linux/macOS: copies in $PNPM_HOME/.tools (~/.local/share/pnpm, ~/Library/pnpm) whose pnpm does not run are removed
+//  - when the pnpm on PATH does not run or is not the repo's ("packageManager": "pnpm@X"), that pnpm goes in ~/.monoheal/pnpm/<X>
+//    with install scripts off and runs through node and its own bin/pnpm.mjs, so npm's allow-scripts or a stale shim cannot break it
+const pnpmWorks = (cmd, args = []) => { const r = spawnSync(cmd, [...args, "-v"], { encoding: "utf8", shell: WIN && cmd === "pnpm", timeout: 30000 }); return r.status === 0 ? (r.stdout ?? "").trim() : ""; };
+const cleanTools = () => { const homes = WIN ? [join(process.env.LOCALAPPDATA ?? "", "pnpm")] : [process.env.PNPM_HOME, join(homedir(), ".local", "share", "pnpm"), join(homedir(), "Library", "pnpm")].filter(Boolean);
+  for (const h of [...new Set(homes)]) { const tools = join(h, ".tools", "pnpm"); if (!existsSync(tools)) continue;
+    for (const v of readdirSync(tools)) { const t = join(tools, v); let bad = false;
+      try { if (WIN) { const ph = join(t, "node_modules", "pnpm", "pnpm"); bad = existsSync(ph) && readFileSync(ph).subarray(0, 2).toString() !== "MZ" && !existsSync(join(t, "node_modules", "pnpm", "pnpm.exe")); }
+        else { const b = join(t, "bin", "pnpm"); bad = !existsSync(b) || pnpmWorks(b) !== v; } } catch { bad = true; }
+      if (bad) { try { rmSync(t, { recursive: true, force: true }); say(`removed a broken pnpm ${v} copy in ${t}`); } catch {} } } } };
+const privatePnpm = (want) => { const d = join(homedir(), ".monoheal", "pnpm", want), js = join(d, "node_modules", "pnpm", "bin", "pnpm.mjs"), cjs = join(d, "node_modules", "pnpm", "bin", "pnpm.cjs");
+  const entry = () => (existsSync(js) ? js : existsSync(cjs) ? cjs : "");
+  const ok = () => !!entry() && pnpmWorks(process.execPath, [entry()]) === want;
+  if (!ok()) { say(`putting pnpm ${want} in ${d} (no working global pnpm needed)`); rmSync(d, { recursive: true, force: true }); mkdirSync(d, { recursive: true });
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^npm_/i.test(k)));
+    const r = spawnSync("npm", ["install", "--prefix", d, "--no-save", "--no-audit", "--no-fund", "--ignore-scripts", "--registry=https://registry.npmjs.org/", `pnpm@${want}`], { stdio: "inherit", shell: WIN, cwd: d, env });
+    if (r.status !== 0 || !ok()) fail(`could not put pnpm ${want} in ${d}`, `delete ${d} and run the same command again`); }
+  // child processes (next, package scripts) find this pnpm first
+  const b = join(d, "shim"); mkdirSync(b, { recursive: true });
+  writeFileSync(join(b, "pnpm.cmd"), `@"${process.execPath}" "${entry()}" %*\r\n`); writeFileSync(join(b, "pnpm"), `#!/bin/sh\nexec "${process.execPath}" "${entry()}" "$@"\n`, { mode: 0o755 });
+  const P = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH"; process.env[P] = b + (WIN ? ";" : ":") + (process.env[P] ?? "");
+  process.env.npm_config_manage_package_manager_versions = "false"; return [process.execPath, [entry()]]; };
+const noPnpmCmd = ["-v", "--version", "-h", "--help", "help"].includes(process.argv[2] ?? "");
+const PN = (() => { if (noPnpmCmd) return ["pnpm", []]; cleanTools(); const have = pnpmWorks("pnpm");
+  if (have && (!pmWant || have === pmWant)) return ["pnpm", []];
+  const want = pmWant || (spawnSync("npm", ["view", "pnpm", "version", "--registry=https://registry.npmjs.org/"], { encoding: "utf8", shell: WIN }).stdout ?? "").trim().split(/\s+/).pop();
+  if (!want) fail("pnpm does not run here and its version could not be read from npm", "check the network, then the same command again");
+  if (!have) say(`the pnpm on this machine does not run: using a private pnpm ${want}`); return privatePnpm(want); })();
+const pnpm = (args, opts = {}) => spawnSync(PN[0], [...PN[1], ...args], { stdio: "inherit", shell: WIN && PN[0] === "pnpm", ...opts });
 // config: monoheal.config.json, or the "monoheal" key of the root package.json
 const config = (() => { const f = join(root, CONFIG_FILE); if (!existsSync(f)) { try { return JSON.parse(readFileSync(join(root, "package.json"), "utf8")).monoheal ?? {}; } catch { return {}; } }
   try { return JSON.parse(readFileSync(f, "utf8")); } catch (e) { fail(`${CONFIG_FILE} is not valid JSON: ${e.message}`, `fix the JSON in ${f}`); } })();
@@ -260,6 +290,9 @@ switch (cmd) {
     if (why) { say(`${why}: next build first`); if (next(app, "build", []) !== 0) fail("next build failed, so there is nothing to start (the error is above)"); }
     process.exit(next(app, "start", a)); }
   case "go": { gitClean(rest[0] && !rest[0].startsWith("-") ? rest[0] : ""); const app = pickApp(config.testApp ?? config.app ?? ""); process.env.MONOHEAL_INSTALLED = "1"; buildLinkedLibs(app); process.exit(next(app, "dev", [])); }
+  // setup (0.3.0): one command out of the box on Windows, macOS and Linux, launched by npm (npm run setup): pnpm repair (above),
+  // registry login from the config, install every pnpm root, build the workspace libraries and the configured app
+  case "setup": { login(); installAll(); const app = pickApp(config.testApp ?? config.app ?? ""); process.env.MONOHEAL_INSTALLED = "1"; buildLinkedLibs(app); const c = next(app, "build", []); if (c === 0) say("setup done. Run the app with: npm start"); process.exit(c); }
   case "test-app": { const app = pickApp(config.testApp ?? config.app ?? ""); ensure(app); buildLinkedLibs(app); process.exit(next(app, "build", [])); }
   case "deploy": case "release": { const c = config[cmd]; if (!c) fail(`no "${cmd}" command in ${CONFIG_FILE}`, `add "${cmd}": "<your command>" to ${CONFIG_FILE}`);
     login(); process.exit(sh([c, ...rest].join(" "), root).status ?? 1); }

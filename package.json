@@ -1,6 +1,6 @@
 {
   "name": "monoheal",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "One global command for Next.js pnpm monorepos: git-clean, dev, build, start, update and doctor that install what is missing and fix common pnpm failures by themselves, on Windows, macOS and Linux.",
   "type": "module",
   "bin": {
@@ -29,7 +29,7 @@
   "author": "Sharad Goyal",
   "license": "MIT",
   "scripts": {
-    "test": "node test/smoke.mjs"
+    "test": "node test/smoke.mjs && node test/broken-pnpm.mjs"
   },
   "repository": {
     "type": "git",
